@@ -100,7 +100,7 @@ jobs:
       - id: meta
         uses: dependabot/fetch-metadata@v3
 
-      - uses: actions/github-script@v8
+      - uses: actions/github-script@v9
         env:
           CHECKS_RESULT: ${{ needs.checks.result }}
           UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
