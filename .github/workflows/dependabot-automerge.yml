@@ -1,0 +1,167 @@
+# Reusable workflow: checks and merges Dependabot PRs in every product. Callers and dependabot.yml are installed by
+# `pnpm dependabot-sync` in urimarti2610/platform (private), from its templates/dependabot.
+#
+#   patch / minor  -> install + checks pass -> (Copilot review without open threads) -> approve, squash-merge, deploy
+#   major          -> label `needs-review`, assign and mention the reviewer (GitHub emails the mention); never merged
+#   0.x minor      -> treated as major (0.4 -> 0.5 breaks like a major in semver)
+#   checks fail    -> same as major: label, assign, mention
+#
+# Without branch protection (GitHub Free, private repos) this workflow is the only gate: it merges only the head SHA
+# that passed the checks, and only PRs opened AND last pushed by Dependabot.
+# Security: the checks job runs the PR's code with a read-only token; the job that merges never runs repo code.
+name: Dependabot auto-merge
+
+on:
+  workflow_call:
+    inputs:
+      install:
+        description: Install command (runs in working-directory).
+        type: string
+        default: pnpm install --frozen-lockfile
+      checks:
+        description: Build and test commands (runs in working-directory). Must fail on a broken update.
+        type: string
+        default: pnpm run --if-present build && pnpm run --if-present test
+      working-directory:
+        type: string
+        default: .
+      deploy-workflow:
+        description: Workflow file to dispatch on the default branch after a merge (a merge by GITHUB_TOKEN triggers no push workflows). Empty = none.
+        type: string
+        default: ''
+      copilot-review:
+        description: "required: merge only after a Copilot review with no unresolved threads; optional: request it, wait, merge if none arrives; off."
+        type: string
+        default: optional
+      copilot-wait-minutes:
+        type: number
+        default: 10
+      reviewer:
+        description: Login assigned and mentioned on PRs that need a human. Empty = repository owner.
+        type: string
+        default: ''
+
+jobs:
+  checks:
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ${{ inputs.working-directory }}/package.json
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: lts/*
+          cache: pnpm
+          cache-dependency-path: ${{ inputs.working-directory }}/pnpm-lock.yaml
+
+      # pnpm 12 reads registry auth only from the user-level .npmrc; the token stays in the env var.
+      - name: Registry auth for @urimarti2610
+        run: |
+          printf '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}\n@urimarti2610:registry=https://npm.pkg.github.com\n' > ~/.npmrc
+
+      - name: Install
+        run: bash -c "$INSTALL"
+        env:
+          INSTALL: ${{ inputs.install }}
+          NODE_AUTH_TOKEN: ${{ secrets.PACKAGES_READ_TOKEN }}
+
+      - name: Checks
+        run: bash -c "$CHECKS"
+        env:
+          CHECKS: ${{ inputs.checks }}
+
+  decide:
+    needs: checks
+    if: always() && needs.checks.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+    steps:
+      - id: meta
+        uses: dependabot/fetch-metadata@v2
+
+      - uses: actions/github-script@v8
+        env:
+          CHECKS_RESULT: ${{ needs.checks.result }}
+          UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
+          DEPLOY_WORKFLOW: ${{ inputs.deploy-workflow }}
+          COPILOT_REVIEW: ${{ inputs.copilot-review }}
+          COPILOT_WAIT_MINUTES: ${{ inputs.copilot-wait-minutes }}
+          REVIEWER: ${{ inputs.reviewer }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const number = context.payload.pull_request.number;
+            const testedSha = context.payload.pull_request.head.sha;
+            const env = process.env;
+            const reviewer = env.REVIEWER || owner;
+
+            // Every "from X to Y" in the body (single and grouped updates); 0.x minor and any major need a human.
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+            const bumps = [...(pr.body || '').matchAll(/from `?v?(\d+)\.(\d+)[^\s`]*`? to `?v?(\d+)\.(\d+)/g)]
+              .map(([, a, b, c, d]) => ({ fromMajor: +a, fromMinor: +b, toMajor: +c, toMinor: +d }));
+            const breaking = env.UPDATE_TYPE === 'version-update:semver-major'
+              || bumps.some((x) => x.toMajor !== x.fromMajor || (x.fromMajor === 0 && x.toMinor !== x.fromMinor));
+
+            const needsHuman = async (why) => {
+              core.notice(`Not merged: ${why}`);
+              await github.rest.issues.addLabels({ owner, repo, issue_number: number, labels: ['needs-review'] });
+              await github.rest.issues.addAssignees({ owner, repo, issue_number: number, assignees: [reviewer] }).catch(() => {});
+              await github.rest.issues.createComment({ owner, repo, issue_number: number,
+                body: `@${reviewer} needs a manual review: ${why}. Not merged automatically.` });
+            };
+
+            if (env.CHECKS_RESULT !== 'success') return needsHuman(`install or checks ${env.CHECKS_RESULT}`);
+            if (breaking) return needsHuman('major update (or 0.x minor)');
+            if (pr.head.sha !== testedSha) return core.notice('PR changed since the checks ran; the new run decides.');
+
+            if (env.COPILOT_REVIEW !== 'off') {
+              const isCopilot = (u) => /copilot/i.test(u?.login || '');
+              const reviewed = async () =>
+                (await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number: number })).some((r) => isCopilot(r.user));
+              let requested = await reviewed();
+              if (!requested) {
+                requested = await github.rest.pulls.requestReviewers({ owner, repo, pull_number: number, reviewers: ['copilot-pull-request-reviewer[bot]'] })
+                  .then(() => true, (e) => { core.warning(`Could not request a Copilot review: ${e.message}`); return false; });
+              }
+              let done = await reviewed();
+              const deadline = Date.now() + Number(env.COPILOT_WAIT_MINUTES) * 60_000;
+              while (requested && !done && Date.now() < deadline) {
+                await new Promise((r) => setTimeout(r, 30_000));
+                done = await reviewed();
+              }
+              if (!done && env.COPILOT_REVIEW === 'required') return needsHuman('no Copilot review arrived');
+              const { repository } = await github.graphql(
+                `query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) { pullRequest(number: $number) { reviewThreads(first: 100) { nodes { isResolved } } } }
+                }`, { owner, repo, number });
+              const open = repository.pullRequest.reviewThreads.nodes.filter((t) => !t.isResolved).length;
+              if (open) return needsHuman(`${open} unresolved review thread(s) (Copilot)`);
+            }
+
+            await github.rest.pulls.createReview({ owner, repo, pull_number: number, commit_id: testedSha, event: 'APPROVE',
+              body: 'Checks passed, not a major update: merged automatically.' })
+              .catch((e) => core.warning(`Could not approve (enable "Allow GitHub Actions to create and approve pull requests"): ${e.message}`));
+            await github.rest.pulls.merge({ owner, repo, pull_number: number, sha: testedSha, merge_method: 'squash' });
+            await github.rest.git.deleteRef({ owner, repo, ref: `heads/${pr.head.ref}` }).catch(() => {});
+            core.notice(`Merged #${number}`);
+
+            if (env.DEPLOY_WORKFLOW) {
+              await github.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: env.DEPLOY_WORKFLOW, ref: pr.base.ref });
+              core.notice(`Dispatched ${env.DEPLOY_WORKFLOW} on ${pr.base.ref}`);
+            }
